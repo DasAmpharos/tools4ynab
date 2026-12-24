@@ -48,6 +48,22 @@ def test_suggests_consistent_payees_only(ynab):
     assert sugs[0].amount == 10.0 and sugs[0].direction == "outflow"
 
 
+def test_suggestions_ignore_unapproved_categories(ynab):
+    def add(payee, category, days_ago, approved):
+        cat = ynab.cat_id(category)
+        ynab.add("chk", -5, payee, days_ago=days_ago, approved=approved, category_id=cat)
+
+    for i in range(3):  # guesses nobody has checked are no evidence
+        add("Guessed Store", "Groceries", 5 + i, approved=False)
+        add("Steady Store", "Groceries", 5 + i, approved=True)
+    for i in range(2):  # and don't make up the numbers
+        add("Nearly Store", "Groceries", 5 + i, approved=True)
+    add("Nearly Store", "Groceries", 1, approved=False)
+    add("Steady Store", "Restaurants", 1, approved=False)  # nor do they count against
+    ctx, txns = ctx_and_txns(ynab)
+    assert names(analysis.suggest(ctx, txns)) == {"Steady Store"}
+
+
 def test_varying_amounts_give_a_payee_only_rule(ynab):
     for i, amt in enumerate((-11, -23, -37)):
         ynab.add(

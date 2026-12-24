@@ -186,8 +186,8 @@ sent (`import_payee_name`), so renamed payees still match.
 
 ## Suggested rules
 
-`suggest` only proposes a rule when every transaction for a payee (or a payee at one
-exact amount) landed in a single category, at least 3 times, recently, for payees
+`suggest` only proposes a rule when every approved transaction for a payee (or a payee
+at one exact amount) landed in a single category, at least 3 times, recently, for payees
 nothing covers yet. It is deliberately conservative:
 
 - Payees you have ever split never get an "any amount" rule (auto-approving would
