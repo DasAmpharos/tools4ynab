@@ -49,12 +49,14 @@ class FakeYnab:
                 "id": "chk",
                 "name": "Acme Checking",
                 "transfer_payee_id": "xfer-chk",
+                "on_budget": True,
                 "deleted": False,
             },
             "sav": {
                 "id": "sav",
                 "name": "Acme Savings",
                 "transfer_payee_id": "xfer-sav",
+                "on_budget": True,
                 "deleted": False,
             },
         }

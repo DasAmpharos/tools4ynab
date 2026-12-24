@@ -14,6 +14,8 @@ from typing import Any
 
 from tools4ynab.core.client import YnabClient, YnabError
 
+from .rules import AI_RULE_NAME
+
 # Fields a categorization rule can change; the only ones `undo` knows how to restore.
 UNDOABLE = {"category_id", "payee_name", "memo", "flag_color", "approved"}
 
@@ -137,6 +139,7 @@ def plan_undo(
     value the run set, so edits you made afterwards are never clobbered."""
     patches: list[dict[str, Any]] = []
     notes: list[str] = []
+    ai_unmarked = False
     for e in entries:
         who = e.get("payee") or e["txn_id"][:8]  # redacted logs identify by transaction id
         amount = f" {e['amount'] / 1000:.2f}" if e.get("amount") is not None else ""
@@ -150,6 +153,7 @@ def plan_undo(
             continue
         current = client.get_transaction(e["txn_id"])
         patch: dict[str, Any] = {"id": e["txn_id"]}
+        is_ai = e["rule"] == AI_RULE_NAME
         for field, new in e["after"].items():
             old = e["before"][field]
             if field not in UNDOABLE or (field == "payee_name" and old is None):
@@ -158,6 +162,18 @@ def plan_undo(
                 notes.append(f"{label}: {field} was changed again since; left alone")
                 continue
             patch[field] = old
+        if is_ai and "flag_color" in patch:
+            if "category_id" in e["after"] and "category_id" not in patch:
+                # The flag is what keeps the AI from replacing the category you chose.
+                del patch["flag_color"]
+                notes.append(f"{label}: kept the AI flag so your category isn't replaced")
+            else:
+                ai_unmarked = True
         if len(patch) > 1:
             patches.append(patch)
+    if ai_unmarked:
+        notes.append(
+            "The next run with AI enabled will categorize the undone [ai] transactions again; "
+            "approve them or turn AI off to prevent that"
+        )
     return patches, notes

@@ -65,6 +65,14 @@ is `tools4ynab reports monthly`. Options go after the command name
 `rules.yaml`, `reports.yaml` and `.env` from the current folder (`--rules` and
 `--config` point elsewhere).
 
+If your keys are in Bitwarden, this fills in the empty settings in `.env` from your vault. It
+needs the [`bw` command](https://bitwarden.com/help/cli/), signed in. It asks for your master
+password and which item to use for each setting, and never prints the secret values:
+
+```bash
+python3 ../tools4ynab/scripts/fill_env.py .env
+```
+
 Each person uses their own personal access token (YNAB > Account Settings > Developer
 Settings). YNAB's terms say tokens are for the account owner only, so don't share them.
 `YNAB_BUDGET_ID` is optional (defaults to your last-used budget); it's the id in the
@@ -74,8 +82,9 @@ budget's URL.
 
 | Command | What it does |
 |---|---|
-| `run [--apply]` | Apply the rules. A dry run unless `--apply`. The default command. |
+| `run [--apply] [--no-ai]` | Apply the rules (plus optional AI fallback). A dry run unless `--apply`. The default command. |
 | `backtest [--months 6]` | Replay the rules over history and flag any transaction where a rule would have chosen differently from you (exit code 1 if any). Also checks splits and transfer pairing. |
+| `ai-backtest [--months 3]` | Evaluate fallback AI categorization against recent approved unmatched transactions using earlier history for grounding. |
 | `unmatched [--months 6]` | Payees no rule covers yet, busiest first. |
 | `suggest [--output FILE]` | Propose rules that were right every time in your history (see below). |
 | `explain TEXT` | For transactions whose payee contains TEXT (or whose id starts with it), show which rule matches, what it would change, or why nothing happens. |
@@ -190,6 +199,55 @@ nothing covers yet. It is deliberately conservative:
 `suggest --output rules.d/suggested.yaml` writes the candidates where they are picked up
 as rules. Delete lines to drop some, or add a payee to `settings.suggest_ignore` in
 `rules.yaml` to stop it being suggested.
+
+## AI fallback categorization
+
+Add an optional top-level `ai:` block to `rules.yaml` to let Claude or Gemini categorize
+unapproved transactions that no deterministic transfer, split, or rule
+matched. The model name picks the provider: `gemini-...` uses Google and needs
+`GEMINI_API_KEY`; anything else uses Anthropic and needs `ANTHROPIC_API_KEY`.
+
+```yaml
+ai:
+  enabled: true
+  model: claude-haiku-5-*            # exact ID, or for Claude a glob that picks the newest active match
+  min_confidence: high               # high | medium
+  flag_color: purple                 # marks AI suggestions so later runs skip them
+  abstain_flag_color: orange         # marks abstentions so later runs skip them
+  clear_on_abstain: false            # set true to also clear YNAB's auto-guess on abstain
+  max_transactions: 25
+  history_months: 6                  # approved history window for few-shot examples
+  exclude_groups: []                 # part of a group name, e.g. completed
+  exclude_categories: []             # exact names; one not in your budget fails the run
+  ignore_payees: []
+  hints:
+    - "Example: short disambiguation note"
+```
+
+- **Rules run first:** Anything matched by a transfer, split, or deterministic rule is
+  skipped by AI, even if that rule is disabled or the transfer's other half hasn't arrived.
+  So are transactions in tracking accounts and any with a flag you set. Everything else that is unapproved (including transactions where YNAB
+  auto-guessed a category) is evaluated by AI without showing YNAB's guess to the model.
+- **YNAB is your review queue:** AI leaves `approved` false and sets `flag_color` (purple by
+  default) on confident suggestions and `abstain_flag_color` (orange) on abstentions.
+  Flagged transactions are skipped on future runs; clear the flag in YNAB to re-run AI on
+  one. `undo` clears it too, except where you have changed the category since, so approve
+  undone transactions or turn AI off if you don't want them categorized again.
+- **Idle runs are free:** When no candidate transactions exist, neither the AI provider nor
+  extended history is called.
+- **Failure isolation & kill switches:** AI provider errors, and YNAB errors while loading
+  what only AI needs, log a warning and still let deterministic rules apply. Pass `--no-ai` or set `YNAB_DISABLE_AI=1` to skip AI.
+- **Calibration:** Run `uv run tools4ynab rules ai-backtest --months 3` before enabling live
+  runs to measure accuracy on your own recent unmatched approved transactions (using older
+  history only for grounding). Add `--model gemini-4-neon`, for example, to compare another
+  model without editing `rules.yaml`.
+- **Privacy:** Only minimal transaction fields (`date`, `payee`, `import_payee`, `amount`,
+  `account`, `memo`) and category names are sent to the provider of the model you
+  chose — never budget ids, account
+  ids, or YNAB's existing auto-guess. In GitHub Actions quiet mode, logs show only `[ai]`
+  field counts and HTTP status/timing lines; full reasons appear only locally and in email.
+  For Gemini, use a key from a Google project with billing turned on: Google may use what
+  you send on the free tier to improve its products.
 
 ## Audit log and undo
 

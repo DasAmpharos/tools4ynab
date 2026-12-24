@@ -5,8 +5,9 @@ categorization rule."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from tools4ynab.core.client import YnabClient
 
@@ -20,8 +21,11 @@ from .engine import (
     plan_splits,
     resolve_categories,
 )
-from .rules import RuleSet, in_scope
+from .rules import AI_RULE_NAME, RuleSet, in_scope
 from .transfers import TransferPair, apply_pair, find_pairs
+
+if TYPE_CHECKING:
+    from .ai import AiClient, AiWarning
 
 
 @dataclass
@@ -38,6 +42,10 @@ def load_context(client: YnabClient, ruleset: RuleSet) -> Context:
     """Fetch categories and resolve every category the rules name (typos fail here)."""
     categories = client.categories()
     index = build_category_index(categories)
+    if ruleset.ai is not None:
+        from .ai import check_exclusions
+
+        check_exclusions(ruleset.ai, categories)
     return Context(
         client,
         ruleset,
@@ -61,6 +69,7 @@ class Plan:
     changes: list[Change]
     splits: list[SplitChange]
     pairs: list[TransferPair]
+    warnings: list[AiWarning] = field(default_factory=list)
 
     @property
     def total(self) -> int:
@@ -98,20 +107,37 @@ def _quiet_lines(plan: Plan) -> list[str]:
     return [f"[{name}] x{n}: {', '.join(sorted(fields[name]))}" for name, n in counts.items()]
 
 
-def build_plan(ctx: Context, all_txns: list[dict[str, Any]]) -> Plan:
+def build_plan(
+    ctx: Context,
+    all_txns: list[dict[str, Any]],
+    *,
+    ai_client: AiClient | None = None,
+    history_loader: Callable[[float], list[dict[str, Any]]] | None = None,
+) -> Plan:
     rs = ctx.ruleset
     pairs = find_pairs(all_txns, rs.transfers)
     paired = {t["id"] for p in pairs for t in (p.source, p.dest)}
     txns = [t for t in all_txns if t["id"] not in paired and in_scope(t, rs.settings.scope)]
     splits = plan_splits(txns, rs.splits, ctx.category_ids)
     split_ids = {s.txn["id"] for s in splits}
+    unsplit = [t for t in txns if t["id"] not in split_ids]
     changes = plan_changes(
-        [t for t in txns if t["id"] not in split_ids],
+        unsplit,
         rs.rules,
         ctx.category_ids,
         ctx.category_names,
     )
-    return Plan(len(txns), changes, splits, pairs)
+    warnings: list[AiWarning] = []
+    if rs.ai is not None and rs.ai.enabled and ai_client is not None:
+        from .ai import plan_fallback
+
+        # `txns` already leaves out complete transfer pairs.
+        handled = split_ids | {t["id"] for t in unsplit if rs.claims(t)}
+        ai_changes, warnings = plan_fallback(
+            ctx, txns, handled, rs.ai, ai_client, history_loader or (lambda _: all_txns)
+        )
+        changes = changes + ai_changes
+    return Plan(len(txns), changes, splits, pairs, warnings)
 
 
 def apply_plan(ctx: Context, plan: Plan, audit: AuditLog) -> list[str]:
@@ -123,6 +149,9 @@ def apply_plan(ctx: Context, plan: Plan, audit: AuditLog) -> list[str]:
         client.update_transactions([c.patch for c in plan.changes])
         for c in plan.changes:
             fields = {k: v for k, v in c.patch.items() if k != "id"}
+            if c.rule.name == AI_RULE_NAME:
+                # Log the category even if unchanged, so undo can tell whether you changed it.
+                fields.setdefault("category_id", c.txn.get("category_id"))
             audit.record(
                 "update",
                 c.txn,

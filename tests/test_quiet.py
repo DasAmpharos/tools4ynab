@@ -192,3 +192,48 @@ def test_client_trace_redacts_the_budget_id(ynab):
     client = YnabClient("test-key-123", "budget-abc")
     client.categories()
     assert client.trace[0].startswith("GET /budgets/<budget>/categories -> 200")
+
+
+def test_ai_quiet_mode_redacts_logs_summary_and_audit_but_emails_details(
+    ynab, anthropic, mailbox, monkeypatch, tmp_path, capsys
+):
+    Path("rules.yaml").write_text(
+        RULES
+        + "\nai:\n"
+        + "  enabled: true\n"
+        + "  model: claude-haiku-5-*\n"
+        + "  min_confidence: high\n"
+        + "  flag_color: purple\n"
+    )
+    txn = ynab.add("chk", -19.25, "Secret Bistro")
+    anthropic.by_payee["Secret Bistro"] = ("Everyday: Restaurants", "high", "fancy pasta spot")
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    assert rules_main(["run", "--apply"]) == 0
+    out = output(capsys)
+    summary_text = summary.read_text()
+    audit_text = next(Path("audit").glob("*.jsonl")).read_text()
+
+    for blob in (out, summary_text, audit_text):
+        for leaked in (
+            "Secret Bistro",
+            "19.25",
+            "19250",
+            "Restaurants",
+            "fancy pasta spot",
+            "sk-ant-test-secret-999",
+        ):
+            assert leaked not in blob
+
+    assert "[ai] x1: category_id, flag_color" in out
+    assert "GET anthropic:/models -> 200" in out
+    assert "POST anthropic:/messages -> 200" in out
+
+    body = mailbox[0].get_body(("plain",)).get_content()
+    assert "Secret Bistro" in body and "Restaurants" in body and "fancy pasta spot" in body
+
+    # Redacted audit log still undoes the AI change cleanly.
+    assert rules_main(["undo", "--apply"]) == 0
+    assert txn["category_id"] is None and txn["flag_color"] is None

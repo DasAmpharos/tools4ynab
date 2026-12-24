@@ -40,6 +40,7 @@ def _covered(ctx: Context, txn: dict[str, Any]) -> bool:
 class Report:
     lines: list[str]
     problems: int
+    quiet_lines: list[str] | None = None  # without spending data, when `lines` has some
 
 
 def backtest(ctx: Context, txns: list[dict[str, Any]]) -> Report:

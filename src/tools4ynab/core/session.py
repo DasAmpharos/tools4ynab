@@ -45,9 +45,16 @@ class Session:
         self.budget_id = self.env.get("YNAB_BUDGET_ID") or "last-used"
         self.client = YnabClient(self.api_key, self.budget_id)
         self.quiet = quiet_mode(self.env)
+        self.extra_trace: list[str] = []
         self._secrets = [
             v
-            for v in (self.api_key, self.budget_id, self.env.get("SMTP_PASSWORD"))
+            for v in (
+                self.api_key,
+                self.budget_id,
+                self.env.get("SMTP_PASSWORD"),
+                self.env.get("ANTHROPIC_API_KEY"),
+                self.env.get("GEMINI_API_KEY"),
+            )
             if v and v != "last-used"
         ]
 
@@ -58,9 +65,10 @@ class Session:
 
     def print_trace(self) -> None:
         """The API calls made so far: status and timing only, safe for public logs."""
-        if self.client.trace:
+        lines = [*self.client.trace, *self.extra_trace]
+        if lines:
             print("API calls:")
-            print("\n".join(f"  {line}" for line in self.client.trace))
+            print("\n".join(f"  {line}" for line in lines))
 
     def send_email(
         self,
