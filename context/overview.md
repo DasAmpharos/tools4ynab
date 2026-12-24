@@ -17,16 +17,17 @@ This repo is only the shared code. Each person keeps their rules, settings, and 
 - `src/tools4ynab/cli.py` registers one click group per tool. Each tool is a package beside it (`rules`, `reports`, `budget`) with its commands in its own `cli.py`.
 - `src/tools4ynab/core/` is shared by the tools: the YNAB client, session and secret handling, email, and click plumbing.
 - `reports` and `budget` commands run through `execute` in `src/tools4ynab/core/commands.py`. `rules` has its own version in `src/tools4ynab/rules/cli.py`, because a failed `--apply` run also sends an email with what was already applied. A change to error handling usually belongs in both.
-- A rules run builds a complete plan first, then applies it. A transaction goes to a transfer pair, then a split, then a categorization rule.
-- External systems: the YNAB REST API, SMTP for email, and the `gh` CLI for `undo --from-github`.
+- A rules run builds a complete plan first, then applies it. A transaction goes to a transfer pair, then a split, then a categorization rule, then the optional AI fallback (only for unapproved, unflagged transactions in budget accounts that no rule matches, counting disabled rules and incomplete transfers).
+- External systems: the YNAB REST API, the Anthropic Messages/Models API or Google's Gemini Interactions API (optional AI fallback, picked by model name), SMTP for email, and the `gh` CLI for `undo --from-github`.
 
 ## Behavior to preserve
 
 - **Writes are opt-in.** Commands that change YNAB are dry runs unless given `--apply`.
-- **Approved transactions are final.** Categorization and split rules never change a category that is already set on an approved transaction.
+- **Approved transactions are final.** Categorization rules, splits, and AI fallback never change a category that is already set on an approved transaction. AI suggestions always leave `approved` false and use flag colors (`flag_color` / `abstain_flag_color`) for idempotency.
 - **Transfer merges never lose money.** The imported inflow is deleted only after YNAB confirms a new counterpart, so a failure leaves at worst a duplicate.
 - **GitHub Actions logs hold no spending data.** Anyone with access to a repo can read its logs and artifacts, so new output needs a quiet version. [Logging and privacy](../README.md#logging-and-privacy) lists what may appear, including in the audit artifact. Emails are not redacted.
-- **Errors never expose secrets.** The API key, budget id, and SMTP password must stay out of messages, including raw exception text.
+- **Errors never expose secrets.** The YNAB API key, budget id, SMTP password, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` must stay out of messages, including raw exception text.
+- **AI failures never block deterministic rules.** AI provider errors, and YNAB errors while loading what only the AI needs, become warnings while deterministic rules still apply.
 - **Email failures never fail a run.** The changes have already been made by then.
 
 ## Setup
@@ -41,9 +42,11 @@ This repo is only the shared code. Each person keeps their rules, settings, and 
 - `src/tools4ynab/core/client.py`: every YNAB API call.
 - `src/tools4ynab/core/session.py`: environment, quiet mode, and secret scrubbing.
 - `src/tools4ynab/rules/planner.py`: builds and applies a rules run.
-- `src/tools4ynab/rules/rules.py`: the `rules.yaml` format and matching.
+- `src/tools4ynab/rules/rules.py`: the `rules.yaml` format, `ai:` config, and matching.
+- `src/tools4ynab/rules/ai.py`: Anthropic and Gemini clients (a shared base class with JSON schema output; model globs are Anthropic only), fallback planning, and `ai-backtest`.
 - `src/tools4ynab/reports/render.py`: report content, as email HTML and terminal text.
 - `src/tools4ynab/budget/snapshot.py`: saving and comparing a month's budget.
+- `scripts/fill_env.py`: fills a `.env` from Bitwarden. Standalone, not part of the installed package; add new `.env` settings to its list.
 - `tests/fake_ynab.py`: the fake API. Extend it when the client uses a new endpoint.
 - `tests/test_quiet.py`: checks that Actions output stays free of spending data.
 - `renovate.json5`: dependency update policy and the reasons for it.

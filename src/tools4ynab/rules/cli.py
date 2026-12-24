@@ -19,9 +19,10 @@ from tools4ynab.core.commands import DefaultGroup
 from tools4ynab.core.session import Session, open_session, where
 
 from . import analysis, digest
+from .ai import AiClient, AiError, AiWarning, ai_backtest, client_class
 from .audit import AuditLog, fetch_github_audit, latest_log, load_entries, plan_undo
 from .planner import Context, apply_plan, build_plan, load_context
-from .rules import RuleError, RuleSet, disable, load_rules, parse_disabled
+from .rules import AiConfig, RuleError, RuleSet, disable, load_rules, parse_disabled
 
 
 class RulesSession(Session):
@@ -68,6 +69,9 @@ def _execute(fn: Callable[..., int], params: dict[str, Any]) -> int:
 
     try:
         code, message, log_message = fn(session, **params), None, None
+    except AiError as e:
+        code, message = 1, session.scrub(str(e))
+        log_message = session.scrub(e.public) if session.quiet else message
     except (RuleError, YnabError) as e:
         code, message = 1, session.scrub(str(e))
         log_message = message
@@ -131,16 +135,40 @@ def rules() -> None:
     With no command, runs `run`."""
 
 
+def _ai_disabled(session: RulesSession, no_ai: bool) -> bool:
+    return no_ai or session.env.get("YNAB_DISABLE_AI", "").lower() in ("1", "true", "yes")
+
+
 @rules.command("run")
 @rules_option
 @audit_dir_option
 @click.option("--apply", is_flag=True, help="Write the changes to YNAB.")
+@click.option("--no-ai", is_flag=True, help="Skip fallback AI categorization.")
 @with_session
-def cmd_run(session: RulesSession, rules_path: Path, audit_dir: Path, apply: bool) -> int:
+def cmd_run(
+    session: RulesSession, rules_path: Path, audit_dir: Path, apply: bool, no_ai: bool
+) -> int:
     """Apply the rules (a dry run unless --apply)."""
     ctx = _load_context(session, rules_path, disabled=True)
     all_txns = _history(session, ctx.ruleset.settings.since_days)
-    plan = build_plan(ctx, all_txns)
+
+    ai_client: AiClient | None = None
+    ai_warnings: list[AiWarning] = []
+    if ctx.ruleset.ai and ctx.ruleset.ai.enabled and not _ai_disabled(session, no_ai):
+        provider = client_class(ctx.ruleset.ai.model)
+        if api_key := session.env.get(provider.key_var):
+            ai_client = provider(api_key)
+            session.extra_trace = ai_client.trace
+        else:
+            text = f"AI categorization skipped: {provider.key_var} is not set"
+            ai_warnings.append(AiWarning(text, text))
+
+    plan = build_plan(
+        ctx,
+        all_txns,
+        ai_client=ai_client,
+        history_loader=lambda m: _history(session, _months_to_days(m)),
+    )
 
     mode = "Applying" if apply else "Dry run:"
     click.echo(
@@ -152,18 +180,26 @@ def cmd_run(session: RulesSession, rules_path: Path, audit_dir: Path, apply: boo
     click.echo("\n".join(lines))
     _write_step_summary(mode, plan.scanned, lines)
 
+    ai_warnings += plan.warnings
+    for w in ai_warnings:
+        click.echo(f"warning: {session.scrub(w.public if session.quiet else w.text)}", err=True)
+    safe_ai_warnings = [session.scrub(w.text) for w in ai_warnings]
+
     duplicates = analysis.find_duplicates(all_txns)
     warnings = [
-        f"Possible duplicate: {analysis._desc(a)} ({a['account_name']}) looks like "
-        f"{analysis._desc(b)}, which the bank imported; check for double-counting"
-        for a, b in duplicates
+        *safe_ai_warnings,
+        *[
+            f"Possible duplicate: {analysis._desc(a)} ({a['account_name']}) looks like "
+            f"{analysis._desc(b)}, which the bank imported; check for double-counting"
+            for a, b in duplicates
+        ],
     ]
     if session.quiet and duplicates:
         click.echo(
             f"{len(duplicates)} possible duplicate(s); run `tools4ynab rules duplicates` locally"
         )
-    elif warnings:
-        click.echo("\n".join(warnings))
+    elif duplicates:
+        click.echo("\n".join(warnings[len(safe_ai_warnings) :]))
 
     if not apply:
         if plan.total:
@@ -182,6 +218,44 @@ def cmd_run(session: RulesSession, rules_path: Path, audit_dir: Path, apply: boo
             warnings,
         )
         session.send_email(subject, text, body)
+    return 0
+
+
+@rules.command("ai-backtest")
+@rules_option
+@click.option(
+    "--months", type=float, default=3, show_default=True, help="Recent months of history to test."
+)
+@click.option(
+    "--limit", type=int, default=100, show_default=True, help="Maximum transactions to test."
+)
+@click.option(
+    "--model", default=None, help="Override ai.model: a Claude ID or glob, or an exact Gemini ID."
+)
+@with_session
+def cmd_ai_backtest(
+    session: RulesSession,
+    rules_path: Path,
+    months: float,
+    limit: int,
+    model: str | None,
+) -> int:
+    """Test AI categorization against recent approved unmatched transactions."""
+    ctx = _load_context(session, rules_path)
+    cfg = ctx.ruleset.ai or AiConfig(enabled=True)
+    provider = client_class(model or cfg.model)
+    api_key = session.env.get(provider.key_var)
+    if not api_key:
+        click.echo(f"{provider.key_var} is not set (put it in .env)", err=True)
+        return 2
+    client = provider(api_key)
+    session.extra_trace = client.trace
+    all_txns = _history(session, _months_to_days(months + cfg.history_months))
+    report = ai_backtest(
+        ctx, all_txns, cfg, client, months=months, limit=limit, model_override=model
+    )
+    quiet = session.quiet and report.quiet_lines is not None
+    click.echo("\n".join(report.quiet_lines if quiet else report.lines))
     return 0
 
 

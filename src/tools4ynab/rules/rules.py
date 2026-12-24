@@ -11,6 +11,23 @@ import yaml
 
 SCOPES = {"uncategorized", "unapproved", "all"}
 FLAG_COLORS = {"red", "orange", "yellow", "green", "blue", "purple", "none"}
+AI_RULE_NAME = "ai"  # what AI changes are logged under
+AI_FLAG_COLORS = FLAG_COLORS - {"none"}
+AI_CONFIDENCE = {"high", "medium"}
+AI_KEYS = {
+    "enabled",
+    "model",
+    "min_confidence",
+    "flag_color",
+    "abstain_flag_color",
+    "clear_on_abstain",
+    "max_transactions",
+    "history_months",
+    "exclude_groups",
+    "exclude_categories",
+    "ignore_payees",
+    "hints",
+}
 MATCH_KEYS = {
     "payee_contains",
     "payee_equals",
@@ -194,6 +211,79 @@ class Settings:
     suggest_ignore: list[str] = field(default_factory=list)  # payees `suggest` skips
 
 
+@dataclass
+class AiConfig:
+    """Optional LLM fallback categorization settings (in the top-level `ai:` block)."""
+
+    enabled: bool = False
+    model: str = "claude-haiku-5-*"
+    min_confidence: str = "high"
+    flag_color: str = "purple"
+    abstain_flag_color: str = "orange"
+    clear_on_abstain: bool = False
+    max_transactions: int = 25
+    history_months: float = 6
+    exclude_groups: list[str] = field(default_factory=list)
+    exclude_categories: list[str] = field(default_factory=list)
+    ignore_payees: list[str] = field(default_factory=list)
+    hints: list[str] = field(default_factory=list)
+
+
+def _parse_ai(raw: Any) -> AiConfig:
+    if not isinstance(raw, dict):
+        raise RuleError("ai must be a mapping")
+    unknown = set(raw) - AI_KEYS
+    if unknown:
+        raise RuleError(f"ai: unknown keys: {sorted(unknown)}")
+
+    cfg = AiConfig()
+    if "enabled" in raw:
+        if not isinstance(raw["enabled"], bool):
+            raise RuleError("ai.enabled must be true or false")
+        cfg.enabled = raw["enabled"]
+    if "model" in raw:
+        if not isinstance(raw["model"], str) or not raw["model"].strip():
+            raise RuleError("ai.model must be a non-empty string")
+        cfg.model = raw["model"].strip()
+    if "min_confidence" in raw:
+        if raw["min_confidence"] not in AI_CONFIDENCE:
+            raise RuleError(f"ai.min_confidence must be one of {sorted(AI_CONFIDENCE)}")
+        cfg.min_confidence = raw["min_confidence"]
+    if "flag_color" in raw:
+        if raw["flag_color"] not in AI_FLAG_COLORS:
+            raise RuleError(f"ai.flag_color must be one of {sorted(AI_FLAG_COLORS)}")
+        cfg.flag_color = raw["flag_color"]
+    if "abstain_flag_color" in raw:
+        # Required: without a marker, the same abstentions would be sent again every run and
+        # could fill `max_transactions`, so older transactions would never be reached.
+        if raw["abstain_flag_color"] not in AI_FLAG_COLORS:
+            raise RuleError(f"ai.abstain_flag_color must be one of {sorted(AI_FLAG_COLORS)}")
+        cfg.abstain_flag_color = raw["abstain_flag_color"]
+    if cfg.abstain_flag_color == cfg.flag_color:
+        raise RuleError("ai.abstain_flag_color must differ from ai.flag_color")
+    if "clear_on_abstain" in raw:
+        if not isinstance(raw["clear_on_abstain"], bool):
+            raise RuleError("ai.clear_on_abstain must be true or false")
+        cfg.clear_on_abstain = raw["clear_on_abstain"]
+    if "max_transactions" in raw:
+        v = raw["max_transactions"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise RuleError("ai.max_transactions must be a positive integer")
+        cfg.max_transactions = v
+    if "history_months" in raw:
+        v = raw["history_months"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+            raise RuleError("ai.history_months must be a positive number")
+        cfg.history_months = float(v)
+    for key in ("exclude_groups", "exclude_categories", "ignore_payees", "hints"):
+        if key in raw and raw[key] is not None:
+            try:
+                setattr(cfg, key, _as_list(raw[key]))
+            except RuleError as e:
+                raise RuleError(f"ai.{key}: {e}") from e
+    return cfg
+
+
 def in_scope(txn: dict[str, Any], scope: str) -> bool:
     if scope == "uncategorized":
         return txn.get("category_id") is None
@@ -254,6 +344,21 @@ class RuleSet:
     rules: list[Rule]
     splits: list[SplitRule]
     transfers: list[TransferRule]
+    ai: AiConfig | None = None
+    # Turned off by `disable`; kept so the AI leaves their transactions alone too.
+    disabled: list[Rule | SplitRule | TransferRule] = field(default_factory=list)
+
+    def claims(self, txn: dict[str, Any]) -> bool:
+        """Whether any rule, split or transfer side (even a disabled one, or a transfer
+        still waiting for its other half) matches, so the AI must not touch it."""
+        for r in [*self.rules, *self.splits, *self.transfers, *self.disabled]:
+            if isinstance(r, TransferRule):
+                side = r.source if txn["amount"] < 0 else r.dest
+                if side.matches(txn):
+                    return True
+            elif r.match.matches(txn):
+                return True
+        return False
 
 
 def parse_disabled(value: str | None) -> list[str]:
@@ -278,6 +383,8 @@ def disable(ruleset: RuleSet, names: list[str]) -> RuleSet:
         keep(ruleset.rules),
         keep(ruleset.splits),
         keep(ruleset.transfers),
+        ruleset.ai,
+        [i for i in everything if i.name.lower() in wanted],
     )
 
 
@@ -314,7 +421,7 @@ def load_rules(path: Path) -> RuleSet:
     rules/splits/transfers and are consulted after the main file (first match
     wins), so hand-written rules always take priority over generated ones."""
     raw = _read_yaml(path)
-    unknown = set(raw) - {"settings", "rules", "splits", "transfers"}
+    unknown = set(raw) - {"settings", "rules", "splits", "transfers", "ai"}
     if unknown:
         raise RuleError(f"unknown top-level keys: {sorted(unknown)}")
 
@@ -325,6 +432,7 @@ def load_rules(path: Path) -> RuleSet:
         isinstance(p, str) for p in settings.suggest_ignore
     ):
         raise RuleError("settings.suggest_ignore must be a list of payee names")
+    ai = _parse_ai(raw["ai"]) if raw.get("ai") is not None else None
 
     rules, splits, transfers = _parse_sections(raw)
     include_dir = path.parent / INCLUDE_DIR
@@ -341,7 +449,10 @@ def load_rules(path: Path) -> RuleSet:
 
     seen: set[str] = set()
     for item in [*rules, *splits, *transfers]:
-        if item.name.lower() in seen:
+        low = item.name.lower()
+        if ai is not None and low == AI_RULE_NAME:
+            raise RuleError("rule name 'ai' is reserved when ai categorization is configured")
+        if low in seen:
             raise RuleError(f"duplicate rule name {item.name!r} (names must be unique)")
-        seen.add(item.name.lower())
-    return RuleSet(settings, rules, splits, transfers)
+        seen.add(low)
+    return RuleSet(settings, rules, splits, transfers, ai)

@@ -40,6 +40,7 @@ def _covered(ctx: Context, txn: dict[str, Any]) -> bool:
 class Report:
     lines: list[str]
     problems: int
+    quiet_lines: list[str] | None = None  # without spending data, when `lines` has some
 
 
 def backtest(ctx: Context, txns: list[dict[str, Any]]) -> Report:
@@ -180,7 +181,8 @@ def suggest(
     max_age_days: int = 120,
 ) -> list[Suggestion]:
     """Rules that would have been right every time in your history, for payees that
-    nothing covers yet and that are still active. Deliberately conservative."""
+    nothing covers yet and that are still active. Deliberately conservative: only approved
+    transactions count, since an unapproved category may be a guess by YNAB or the AI."""
     skip_cats = {
         c["id"]
         for c in ctx.categories
@@ -196,6 +198,7 @@ def suggest(
         payee = t.get("payee_name") or ""
         if (
             _plain(t)
+            and t.get("approved")
             and t.get("category_id")
             and payee
             and not payee.lower().startswith(NEVER_SUGGEST_PAYEES)
